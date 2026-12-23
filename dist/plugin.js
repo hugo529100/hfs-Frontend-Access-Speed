@@ -1,4 +1,4 @@
-exports.version = 3.1
+exports.version = 3.3
 exports.repo = "hugo529100/hfs-Frontend-Access-Speed"
 exports.description = 'Improves frontend access speed with on-demand heavy plugins, batched UI refresh, server folders that are shown without probing, offline drive filtering, and idle element cleanup.'
 exports.apiRequired = 14
@@ -42,6 +42,8 @@ let onlineReady = false
 let monitorProcess = null
 let monitorStopped = false
 let monitorRestartTimer = null
+let sharedDriveTimer = null
+let sharedDriveMissSince = 0
 
 function driveLetterOf(source) {
     const m = /^([A-Za-z]):(?:[\\/]|$)/.exec(String(source || ''))
@@ -73,6 +75,41 @@ function notifyDrives() {
     } catch (e) { /* client notifications are best-effort */ }
 }
 
+function applyDriveLetters(letters) {
+    const next = new Set((Array.isArray(letters) ? letters : [])
+        .map(x => String(x).trim().toUpperCase())
+        .filter(x => /^[A-Z]$/.test(x)))
+    const changed = !onlineReady || !sameDriveSet(next, onlineDrives)
+    onlineDrives = next
+    onlineReady = true
+    if (changed) notifyDrives()
+}
+
+function sharedDriveSnapshot(api) {
+    try {
+        const results = api.customApiCall('diskMonitorOnlineDrives')
+        if (!Array.isArray(results)) return null
+        return results.find(x => x && typeof x === 'object' && typeof x.ready === 'boolean') || null
+    } catch (e) {
+        return null
+    }
+}
+
+function diskMonitorInstalled(api) {
+    try {
+        const mgr = api.require('./plugins')
+        if (!mgr) return false
+        const info = mgr.getPluginInfo?.('Disk-monitor')
+            || mgr.findPluginByRepo?.('hugo529100/hfs-Disk-monitor')
+        if (!info) return false
+        if (typeof mgr.isPluginEnabled === 'function' && !mgr.isPluginEnabled(info.id, true))
+            return false
+        return true
+    } catch (e) {
+        return false
+    }
+}
+
 async function applySeeWithoutProbing(api, enabled = true) {
     let vfsModule
     try { vfsModule = api.require('./vfs') } catch { return 0 }
@@ -99,7 +136,6 @@ async function applySeeWithoutProbing(api, enabled = true) {
             api.log('[Frontend-Access-Speed] saveVfs failed:', String(e?.message || e))
         }
     }
-    if (changed) api.log('[Frontend-Access-Speed] see_without_probing', target ? 'enabled' : 'disabled', 'on', changed, 'folder(s)')
     return changed
 }
 
@@ -150,13 +186,7 @@ while ($true) {
                     buffer = buffer.slice(at + 1)
                     if (!line.startsWith('drives:')) continue
                     const letters = line.slice(7).split(',')
-                        .map(x => x.trim().toUpperCase())
-                        .filter(x => /^[A-Z]$/.test(x))
-                    const next = new Set(letters)
-                    const changed = !onlineReady || !sameDriveSet(next, onlineDrives)
-                    onlineDrives = next
-                    onlineReady = true
-                    if (changed) notifyDrives()
+                    applyDriveLetters(letters)
                     finish()
                 }
             })
@@ -195,7 +225,39 @@ exports.onDirEntry = ({ node }) => {
     if (letter && !onlineDrives.has(letter)) return false
 }
 
+function stopSharedDriveMonitor() {
+    if (sharedDriveTimer) {
+        clearInterval(sharedDriveTimer)
+        sharedDriveTimer = null
+    }
+    sharedDriveMissSince = 0
+}
+
+function startSharedDriveMonitor(api) {
+    stopSharedDriveMonitor()
+    sharedDriveMissSince = Date.now()
+    const poll = () => {
+        if (!hiddenDrivesEnabled) return
+        const snapshot = sharedDriveSnapshot(api)
+        if (snapshot?.ready && Array.isArray(snapshot.drives)) {
+            applyDriveLetters(snapshot.drives)
+            sharedDriveMissSince = Date.now()
+            return
+        }
+        // Disk-monitor may be starting, reloading, or running without passive mode.
+        // Fall back to our own reader after a short grace period.
+        if (Date.now() - sharedDriveMissSince >= 20_000) {
+            stopSharedDriveMonitor()
+            startDriveMonitor(api).catch(() => {})
+        }
+    }
+    poll()
+    sharedDriveTimer = setInterval(poll, DRIVE_CHECK_SECONDS * 1000)
+    sharedDriveTimer.unref?.()
+}
+
 function stopDriveMonitor() {
+    stopSharedDriveMonitor()
     monitorStopped = true
     onlineReady = false
     if (monitorRestartTimer) {
@@ -214,16 +276,24 @@ exports.init = async api => {
     hiddenDrivesEnabled = enabled
 
     await applySeeWithoutProbing(api, enabled)
-    if (enabled)
-        await startDriveMonitor(api)
+    if (enabled) {
+        if (sharedDriveSnapshot(api) || diskMonitorInstalled(api))
+            startSharedDriveMonitor(api)
+        else
+            await startDriveMonitor(api)
+    }
 
     api.subscribeConfig('serverDriveOptimization', value => {
         const on = value !== false
         if (on === hiddenDrivesEnabled) return
         hiddenDrivesEnabled = on
         applySeeWithoutProbing(api, on).catch(() => {})
-        if (on)
-            startDriveMonitor(api).catch(() => {})
+        if (on) {
+            if (sharedDriveSnapshot(api) || diskMonitorInstalled(api))
+                startSharedDriveMonitor(api)
+            else
+                startDriveMonitor(api).catch(() => {})
+        }
         else
             stopDriveMonitor()
     })
